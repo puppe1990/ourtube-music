@@ -1,4 +1,5 @@
 import { createMusicApi, resolveInvoker } from '/src/api.mjs'
+import { albumActionButtons } from '/src/albumView.mjs'
 import { isFavorite, readFavorites, toggleFavorite } from '/src/favorites.mjs'
 import { formatBitrate, formatDuration, shorten } from '/src/format.mjs'
 import {
@@ -29,7 +30,9 @@ import {
   shareLyricsText,
 } from '/src/lyrics.mjs'
 import { largerCoverUrl, nowPlayingAriaLabel, syncNowPlayingGlyphs } from '/src/nowPlaying.mjs'
+import { attachDashAudio } from '/src/dashPlayback.mjs'
 import {
+  needsMediaSource,
   playPauseAriaLabel,
   shouldResumeStall,
   stallResumeSrc,
@@ -60,6 +63,7 @@ import {
   isOfflineSaved,
 } from '/src/offline.mjs'
 import { offlineAlbumButton, offlineSaveButton, renderDownloadsPage } from '/src/offlineView.mjs'
+import { isAlbumSaved, readSavedAlbums, toggleSavedAlbum } from '/src/savedAlbums.mjs'
 import { searchHref, searchPlayableTracks, searchStateFromHash } from '/src/searchFeed.mjs'
 import { renderSearchPage } from '/src/searchView.mjs'
 
@@ -78,6 +82,7 @@ const state = {
   current: null,
   recent: [],
   favorites: [],
+  savedAlbums: [],
   offline: [],
   homeLoaded: false,
   guide: [],
@@ -91,6 +96,7 @@ const state = {
   shuffle: false,
   resumeAt: null,
   stallAttempts: 0,
+  usingDash: false,
 }
 
 const $ = (selector) => document.querySelector(selector)
@@ -401,11 +407,33 @@ function renderWatch(track) {
     </section>`
 }
 
+function savedAlbumCard(album) {
+  return shelfCard({
+    browseId: album.browseId,
+    title: album.title,
+    artist: album.artist,
+    thumbnail: album.thumbnail,
+    album: 'Álbum',
+  })
+}
+
 function renderFavorites() {
+  const albums = state.savedAlbums.length
+    ? `<section class="shelf">
+      <div class="shelf-head">
+        <div>
+          <h2 class="section-title">${state.savedAlbums.length} álbuns salvos</h2>
+          <p class="shelf-sub">Guardados neste Mac</p>
+        </div>
+      </div>
+      <div class="shelf-grid">${state.savedAlbums.map(savedAlbumCard).join('')}</div>
+    </section>`
+    : ''
   dom.main.innerHTML = `
     <section class="hero">
       <h1>Músicas curtidas</h1>
     </section>
+    ${albums}
     <section class="shelf">
       <div class="shelf-head">
         <div>
@@ -482,6 +510,12 @@ function tryResumeStall() {
   state.stallAttempts = (state.stallAttempts ?? 0) + 1
   state.resumeAt = dom.audio.currentTime
   setStatus('retomando áudio…')
+  if (state.usingDash) {
+    attachDashAudio(dom.audio, state.audioBase)
+      .then(() => dom.audio.play())
+      .catch(() => setStatus('áudio indisponível', 'error'))
+    return
+  }
   dom.audio.src = stallResumeSrc(state.audioBase, {
     now: Date.now(),
     variantFallback: state.variantFallback,
@@ -664,8 +698,13 @@ async function play(track, queue) {
     }
     state.audioBase = audioSrc
     state.variantFallback = false
-    dom.audio.src = audioSrc
-    dom.audio.load()
+    state.usingDash = needsMediaSource(stream)
+    if (state.usingDash) {
+      await attachDashAudio(dom.audio, audioSrc)
+    } else {
+      dom.audio.src = audioSrc
+      dom.audio.load()
+    }
     await dom.audio.play().catch(() => setStatus('clique no play', 'info'))
     refreshPlayPauseIcon()
 
@@ -821,6 +860,48 @@ function persistFavorites() {
     localStorage.setItem('ourtube-favorites', JSON.stringify(state.favorites))
   } catch (_error) {
     // Storage is optional; the session keeps the list in memory.
+  }
+}
+
+function persistSavedAlbums() {
+  try {
+    localStorage.setItem('ourtube-saved-albums', JSON.stringify(state.savedAlbums))
+  } catch (_error) {
+    // Storage is optional; the session keeps the list in memory.
+  }
+}
+
+function albumLibraryRecord(browseId) {
+  const header = state.album?.browseId === browseId ? state.album.feed?.header : null
+  const existing = state.savedAlbums.find((item) => item.browseId === browseId)
+  return (
+    existing ?? {
+      browseId,
+      title: header?.title || '',
+      artist: header?.artist || '',
+      thumbnail: header?.thumbnail || '',
+      playlistId: header?.playlistId || '',
+    }
+  )
+}
+
+function toggleLibraryAlbum(browseId) {
+  if (!isAlbumBrowseId(browseId)) return
+  state.savedAlbums = toggleSavedAlbum(state.savedAlbums, albumLibraryRecord(browseId))
+  persistSavedAlbums()
+  if (state.album && isCatalogBrowseId(browseIdFromPath(location.hash))) {
+    renderCatalogPage(state.album.browseId, state.album.feed)
+  } else if (location.hash.startsWith('#/favorites')) {
+    renderFavorites()
+  }
+}
+
+async function copyAlbumShare(url) {
+  try {
+    await navigator.clipboard.writeText(url)
+    setStatus('link copiado')
+  } catch (_error) {
+    setStatus('não deu para copiar o link', 'error')
   }
 }
 
@@ -1200,6 +1281,11 @@ function renderAlbumPage(browseId, feed) {
   const playButton = playTrack
     ? `<button class="album-play" type="button" ${playAttrs(playTrack)} aria-label="Tocar álbum">${ICON_PLAY}</button>`
     : ''
+  const library = albumActionButtons({
+    browseId,
+    playlistId: header.playlistId,
+    saved: isAlbumSaved(state.savedAlbums, browseId),
+  })
   const download = isAlbumBrowseId(browseId)
     ? offlineAlbumButton(browseId, albumOfflineState(state.offline, tracks))
     : ''
@@ -1214,7 +1300,7 @@ function renderAlbumPage(browseId, feed) {
         <h1>${escapeHtml(header.title)}</h1>
         <p class="album-subtitle">${escapeHtml(header.subtitle)}</p>
         <p class="album-meta">${escapeHtml(header.secondSubtitle)}</p>
-        <div class="album-actions">${playButton}${download}</div>
+        <div class="album-actions">${playButton}${library}${download}</div>
       </div>
       ${list}
     </section>
@@ -1617,6 +1703,20 @@ function wireEvents() {
       toggleAlbumDownload(albumBtn.dataset.offlineAlbum)
       return
     }
+    const libraryBtn = event.target.closest('[data-save-album]')
+    if (libraryBtn?.dataset.saveAlbum) {
+      event.preventDefault()
+      event.stopPropagation()
+      toggleLibraryAlbum(libraryBtn.dataset.saveAlbum)
+      return
+    }
+    const shareBtn = event.target.closest('[data-share-url]')
+    if (shareBtn?.dataset.shareUrl) {
+      event.preventDefault()
+      event.stopPropagation()
+      copyAlbumShare(shareBtn.dataset.shareUrl)
+      return
+    }
     const playlistBtn = event.target.closest('[data-play-playlist]')
     if (playlistBtn?.dataset.playPlaylist) {
       event.preventDefault()
@@ -1876,6 +1976,7 @@ async function boot() {
     state.recent = []
   }
   state.favorites = readFavorites(localStorage.getItem('ourtube-favorites'))
+  state.savedAlbums = readSavedAlbums(localStorage.getItem('ourtube-saved-albums'))
   await loadOffline()
 
   const savedTheme = (() => {

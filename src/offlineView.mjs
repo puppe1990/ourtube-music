@@ -35,7 +35,7 @@ export function offlineAlbumButton(browseId, state) {
   if (!id) return ''
   const label = offlineAlbumLabel(state)
   const saved = state === 'all'
-  return `<button class="album-download" type="button" data-offline-album="${escapeHtml(id)}" data-saved="${saved}" aria-pressed="${saved}">${ICON_DOWNLOAD}<span>${escapeHtml(label)}</span></button>`
+  return `<button class="album-chip album-download" type="button" data-offline-album="${escapeHtml(id)}" data-saved="${saved}" aria-pressed="${saved}">${ICON_DOWNLOAD}<span>${escapeHtml(label)}</span></button>`
 }
 
 function albumCard(album, playingId) {

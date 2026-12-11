@@ -66,3 +66,40 @@ fn a_dead_window_refreshes_instead_of_closing_the_body_short() {
     assert_eq!(after_failed_window(502, 0, 0), WindowAction::RefreshUrl);
     assert_eq!(after_failed_window(0, 0, 0), WindowAction::RefreshUrl);
 }
+
+#[test]
+fn content_range_start_reads_the_cdn_offset() {
+    use ourtube_music::stream_windows::content_range_start;
+    assert_eq!(
+        content_range_start(Some("bytes 1048576-1064959/4036551")),
+        Some(1_048_576)
+    );
+    assert_eq!(content_range_start(Some("bytes 0-262143/4036551")), Some(0));
+}
+
+#[test]
+fn a_window_that_restarts_at_byte_zero_does_not_match_a_mid_track_offset() {
+    // After a 403 the proxy refreshed the URL and appended bytes from 0 onto
+    // a 1 MiB prefix; the MP4 broke at 1.13 MiB (NEED2FEEL, probed 2026-12-10).
+    use ourtube_music::stream_windows::window_matches_offset;
+    assert!(!window_matches_offset(
+        1_048_576,
+        Some("bytes 0-262143/4036551")
+    ));
+    assert!(window_matches_offset(
+        1_048_576,
+        Some("bytes 1048576-1064959/4036551")
+    ));
+    assert!(window_matches_offset(0, None));
+    assert!(!window_matches_offset(1_048_576, None));
+}
+
+#[test]
+fn a_403_shrink_sticks_so_the_next_window_does_not_retry_256_kib() {
+    // 256/64 KiB 403 at offset 1 MiB; 16 KiB 206. Restarting at 256 each
+    // window re-403s and tempts a URL refresh that misaligns the body.
+    use ourtube_music::stream_windows::shrink_window;
+    assert_eq!(shrink_window(0), Some(1));
+    assert_eq!(shrink_window(1), Some(2));
+    assert_eq!(shrink_window(2), None);
+}

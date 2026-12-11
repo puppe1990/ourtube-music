@@ -1,3 +1,4 @@
+use std::sync::Mutex;
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -8,22 +9,26 @@ use crate::innertube::endpoints::{
     ANDROID_SDK, ANDROID_USER_AGENT, BASE_URL, BROWSE, GUIDE, IOS_CLIENT_NAME, IOS_CLIENT_VERSION,
     IOS_DEVICE_MODEL, IOS_OS_VERSION, LOCALE, NEXT, PLAYER, REGION, SEARCH, SUGGESTIONS,
     USER_AGENT, VR_ANDROID_SDK, VR_CLIENT_NAME, VR_CLIENT_VERSION, VR_DEVICE_MAKE, VR_DEVICE_MODEL,
-    VR_OS_VERSION, VR_USER_AGENT, WEB_CLIENT_NAME, WEB_CLIENT_VERSION,
+    VR_OS_VERSION, VR_USER_AGENT, WEB_CLIENT_NAME, WEB_CLIENT_VERSION, YOUTUBE_ORIGIN,
 };
 use crate::innertube::models::{Account, GuideEntry, HomeFeed, Lyrics, SearchFeed, Stream, Track};
 use crate::innertube::parsers::{
     parse_account, parse_guide, parse_home_feed, parse_list_account_rows, parse_lyrics,
     parse_lyrics_browse_id, parse_queue, parse_search_feed, parse_stream_with, parse_suggestions,
 };
+pub use crate::innertube::player::{
+    attaches_cookies, extra_player_headers, media_user_agent, player_kinds, player_origin,
+    visitor_data_from_html, with_visitor_data,
+};
 
 pub const HOME_BROWSE_IDS: [&str; 2] = ["FEmusic_home", "FEmusic_explore"];
 pub const HOME_CONTINUATION_PAGES: usize = 4;
 
-/// Only /player needs the Android client (itag 18); browsing stays WEB_REMIX
+/// /player starts on ANDROID_VR (muxed itag 18); browsing stays WEB_REMIX
 /// so the payloads match the ones the music web app renders.
 pub fn client_kind_for(endpoint: &str) -> ClientKind {
     if endpoint == PLAYER {
-        ClientKind::Android
+        ClientKind::AndroidVr
     } else {
         ClientKind::WebRemix
     }
@@ -140,6 +145,7 @@ fn client_context(kind: ClientKind) -> Value {
                 "deviceMake": VR_DEVICE_MAKE,
                 "deviceModel": VR_DEVICE_MODEL,
                 "androidSdkVersion": VR_ANDROID_SDK,
+                "userAgent": VR_USER_AGENT,
                 "osName": "Android",
                 "osVersion": VR_OS_VERSION,
                 "hl": LOCALE,
@@ -153,6 +159,7 @@ pub struct MusicClient {
     base_url: String,
     http: reqwest::blocking::Client,
     credentials: Option<CookieAuth>,
+    visitor_data: Mutex<Option<String>>,
 }
 
 impl Default for MusicClient {
@@ -175,6 +182,7 @@ impl MusicClient {
             base_url: base_url.trim_end_matches('/').to_string(),
             http,
             credentials: None,
+            visitor_data: Mutex::new(None),
         }
     }
 
@@ -313,8 +321,8 @@ impl MusicClient {
     }
 
     /// `variant`: `None` = muxed itag 18 when present, `webm` = Opus,
-    /// `muxed` = progressive MP4. ANDROID is tried first because it ships
-    /// itag 18 with a direct URL; IOS is the fallback that only has DASH audio.
+    /// `muxed` = progressive MP4. ANDROID_VR is tried first because it still
+    /// ships itag 18 with `ratebypass=yes`; ANDROID then IOS cover kids titles.
     pub fn stream_variant(&self, video_id: &str, variant: Option<&str>) -> Result<Stream, String> {
         let container = if variant == Some("webm") {
             Some("webm")
@@ -322,8 +330,17 @@ impl MusicClient {
             None
         };
         let mut last_error = None;
-        for kind in [ClientKind::Android, ClientKind::Ios] {
-            let body = request_body_for(kind, json!({ "videoId": video_id }));
+        for kind in player_kinds() {
+            let mut body = request_body_for(kind, json!({ "videoId": video_id }));
+            if kind == ClientKind::AndroidVr {
+                match self.ensure_visitor_data(video_id) {
+                    Ok(visitor) => body = with_visitor_data(body, &visitor),
+                    Err(error) => {
+                        last_error = Some(error);
+                        continue;
+                    }
+                }
+            }
             match self.call_as(kind, PLAYER, body) {
                 Ok(payload) => match parse_stream_with(&payload, container) {
                     Ok(mut stream) => match playback_source(&stream, variant) {
@@ -418,7 +435,7 @@ impl MusicClient {
     ) -> Result<reqwest::blocking::Response, String> {
         self.http
             .get(media_url)
-            .header("user-agent", ANDROID_USER_AGENT)
+            .header("user-agent", media_user_agent(media_url))
             .header("range", range)
             .send()
             .map_err(|error| format!("GET media failed: {error}"))
@@ -455,7 +472,7 @@ impl MusicClient {
                 let candidate = self
                     .http
                     .get(&media_url)
-                    .header("user-agent", ANDROID_USER_AGENT)
+                    .header("user-agent", media_user_agent(&media_url))
                     .header("range", &range)
                     .send()
                     .map_err(|error| format!("GET media {video_id} failed: {error}"))?;
@@ -518,25 +535,70 @@ impl MusicClient {
         self.call_as(client_kind_for(endpoint), endpoint, body)
     }
 
+    fn ensure_visitor_data(&self, video_id: &str) -> Result<String, String> {
+        if let Ok(cached) = self.visitor_data.lock() {
+            if let Some(value) = cached.as_ref().filter(|value| !value.is_empty()) {
+                return Ok(value.clone());
+            }
+        }
+        let url = format!("{YOUTUBE_ORIGIN}/embed/{video_id}");
+        let response = self
+            .http
+            .get(&url)
+            .header("user-agent", USER_AGENT)
+            .send()
+            .map_err(|error| format!("GET youtube embed failed: {error}"))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(format!(
+                "GET youtube embed returned HTTP {}",
+                status.as_u16()
+            ));
+        }
+        let html = response
+            .text()
+            .map_err(|error| format!("GET youtube embed returned invalid body: {error}"))?;
+        let visitor = visitor_data_from_html(&html)
+            .ok_or_else(|| "youtube embed returned no visitorData".to_string())?;
+        if let Ok(mut cached) = self.visitor_data.lock() {
+            *cached = Some(visitor.clone());
+        }
+        Ok(visitor)
+    }
+
     fn call_as(&self, kind: ClientKind, endpoint: &str, body: Value) -> Result<Value, String> {
-        let url = format!("{}{endpoint}?prettyPrint=false", self.base_url);
+        let origin = if kind == ClientKind::AndroidVr {
+            YOUTUBE_ORIGIN
+        } else {
+            self.base_url.as_str()
+        };
+        let url = format!("{origin}{endpoint}?prettyPrint=false");
+        let visitor = body
+            .pointer("/context/client/visitorData")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         let mut request = self
             .http
             .post(&url)
             .header("content-type", "application/json")
             .header("user-agent", user_agent_for(kind))
             .json(&body);
-        if let Some(credentials) = &self.credentials {
-            request = request.header("cookie", credentials.cookies.clone());
-            if signs_with_sapisid(kind) {
-                request = request
-                    .header(
-                        "authorization",
-                        credentials.authorization(crate::session::now_epoch()),
-                    )
-                    .header("x-goog-authuser", "0")
-                    .header("origin", ORIGIN)
-                    .header("referer", format!("{ORIGIN}/"));
+        for (name, value) in extra_player_headers(kind, visitor) {
+            request = request.header(name, value);
+        }
+        if attaches_cookies(kind) {
+            if let Some(credentials) = &self.credentials {
+                request = request.header("cookie", credentials.cookies.clone());
+                if signs_with_sapisid(kind) {
+                    request = request
+                        .header(
+                            "authorization",
+                            credentials.authorization(crate::session::now_epoch()),
+                        )
+                        .header("x-goog-authuser", "0")
+                        .header("origin", ORIGIN)
+                        .header("referer", format!("{ORIGIN}/"));
+                }
             }
         }
         let response = request
