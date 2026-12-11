@@ -1,23 +1,22 @@
 //! Localhost audio proxy. The webview asks for `/audio/<videoId>`; the proxy
-//! resolves a fresh googlevideo URL, downloads the whole track in 1 MiB windows
-//! (the CDN rejects bigger spans) and serves byte ranges from memory. It keeps
-//! playback working when a URL expires and gives MSE a stable, seekable source.
+//! resolves a fresh googlevideo URL and forwards the caller's Range to the CDN
+//! window by window, writing each chunk as it arrives. Buffering the whole
+//! track first left `<audio>` silent for 15–26 s on a cold play (probed
+//! 2026-11-27); the windows keep the CDN happy and the first sound early.
 
-use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread;
-use std::time::Instant;
+use std::time::Duration;
 
-use crate::innertube::client::MusicClient;
+use crate::innertube::client::{playback_source, MusicClient};
+use crate::innertube::models::Stream;
 use crate::offline::OfflineStore;
 use crate::session::AuthSession;
+use crate::stream_windows::{open_window_chain, refresh_media_url, WindowAction};
 
 const MAX_HEAD_BYTES: usize = 8 * 1024;
-const RANGE_WINDOW: u64 = 1024 * 1024;
-const FALLBACK_WINDOWS: [u64; 2] = [256 * 1024, 64 * 1024];
-const CACHE_TTL_SECS: u64 = 900;
 
 pub struct AudioProxy {
     base_url: String,
@@ -32,12 +31,6 @@ impl AudioProxy {
 pub struct AudioRequest {
     pub video_id: String,
     pub variant: Option<String>,
-}
-
-struct MediaFile {
-    mime: String,
-    bytes: Vec<u8>,
-    stored_at: Instant,
 }
 
 pub fn audio_path(video_id: &str, variant: Option<&str>) -> String {
@@ -100,47 +93,9 @@ where
     None
 }
 
-pub fn bounded_range(header: Option<&str>) -> String {
-    range_candidates(header)
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| format!("bytes=0-{}", RANGE_WINDOW - 1))
-}
-
-/// Ordered upstream ranges to try: the client's own range when it is closed,
-/// otherwise a 1 MiB window and progressively smaller ones.
-pub fn range_candidates(header: Option<&str>) -> Vec<String> {
-    let Some(raw) = header
-        .map(str::trim)
-        .and_then(|value| value.strip_prefix("bytes="))
-    else {
-        return range_windows(0);
-    };
-    let Some((start, end)) = raw.split_once('-') else {
-        return range_windows(0);
-    };
-    let Ok(start) = start.parse::<u64>() else {
-        return range_windows(0);
-    };
-    if end.is_empty() {
-        return range_windows(start);
-    }
-    let Ok(end) = end.parse::<u64>() else {
-        return range_windows(start);
-    };
-    vec![format!("bytes={start}-{end}")]
-}
-
-fn range_windows(start: u64) -> Vec<String> {
-    let mut windows: Vec<String> = Vec::with_capacity(1 + FALLBACK_WINDOWS.len());
-    windows.push(format!("bytes={start}-{}", start + RANGE_WINDOW - 1));
-    for size in FALLBACK_WINDOWS {
-        windows.push(format!("bytes={start}-{}", start + size - 1));
-    }
-    windows
-}
-
-/// Maps a client `Range` onto a buffer of `total` bytes.
+/// Maps a client `Range` onto a buffer of `total` bytes. WKWebView probes a
+/// suffix range (`bytes=-1024`) to get the file size; answering 416 made it
+/// give up on the track (probed 2026-11-27).
 pub fn slice_for_range(total: u64, header: Option<&str>) -> Option<(u64, u64)> {
     let Some(raw) = header
         .map(str::trim)
@@ -149,6 +104,14 @@ pub fn slice_for_range(total: u64, header: Option<&str>) -> Option<(u64, u64)> {
         return Some((0, total));
     };
     let (start, end) = raw.split_once('-')?;
+    if start.is_empty() {
+        let suffix = end.parse::<u64>().ok()?.min(total);
+        return if suffix == 0 {
+            None
+        } else {
+            Some((total - suffix, total))
+        };
+    }
     let start = start.parse::<u64>().ok()?;
     if start >= total {
         return None;
@@ -170,14 +133,12 @@ pub fn slice_for_range(total: u64, header: Option<&str>) -> Option<(u64, u64)> {
 pub fn start(session: Arc<AuthSession>, offline: Arc<OfflineStore>) -> io::Result<AudioProxy> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let port = listener.local_addr()?.port();
-    let cache: Arc<Mutex<HashMap<String, MediaFile>>> = Arc::new(Mutex::new(HashMap::new()));
     thread::spawn(move || {
         for connection in listener.incoming().flatten() {
             let session = Arc::clone(&session);
             let offline = Arc::clone(&offline);
-            let cache = Arc::clone(&cache);
             thread::spawn(move || {
-                let _ = serve(connection, session, offline, cache);
+                let _ = serve(connection, session, offline);
             });
         }
     });
@@ -190,7 +151,6 @@ fn serve(
     mut connection: TcpStream,
     session: Arc<AuthSession>,
     offline: Arc<OfflineStore>,
-    cache: Arc<Mutex<HashMap<String, MediaFile>>>,
 ) -> io::Result<()> {
     let head = read_head(&mut connection)?;
     let mut lines = head.split("\r\n");
@@ -207,37 +167,217 @@ fn serve(
         return write_body(&mut connection, &mime, &bytes, range.as_deref());
     }
 
-    let key = format!("{}:{:?}", request.video_id, request.variant);
-    let cached = cache.lock().ok().and_then(|map| {
-        map.get(&key)
-            .map(|entry| (entry.mime.clone(), entry.bytes.clone(), entry.stored_at))
-    });
-    let (mime, bytes) = match cached {
-        Some((mime, bytes, stored_at)) if stored_at.elapsed().as_secs() < CACHE_TTL_SECS => {
-            (mime, bytes)
-        }
-        _ => {
-            let client = MusicClient::new().with_cookies(session.credentials());
-            match client.fetch_media(&request.video_id, request.variant.as_deref()) {
-                Ok((stream, bytes)) => {
-                    if let Ok(mut map) = cache.lock() {
-                        map.insert(
-                            key,
-                            MediaFile {
-                                mime: stream.mime_type.clone(),
-                                bytes: bytes.clone(),
-                                stored_at: Instant::now(),
-                            },
-                        );
-                    }
-                    (stream.mime_type, bytes)
-                }
-                Err(error) => return write_plain(&mut connection, 502, &error),
-            }
-        }
-    };
-    write_body(&mut connection, &mime, &bytes, range.as_deref())
+    let client = MusicClient::new().with_cookies(session.credentials());
+    match client.stream_variant(&request.video_id, request.variant.as_deref()) {
+        Ok(stream) => stream_to_client(
+            &mut connection,
+            &client,
+            &stream,
+            range.as_deref(),
+            request.variant.as_deref(),
+        ),
+        Err(error) => write_plain(&mut connection, 502, &error),
+    }
+}
 
+/// Streams the track from googlevideo straight into the socket: the response
+/// head goes out before the first byte of media, so the webview can start
+/// playing while the rest is still in flight.
+fn stream_to_client(
+    connection: &mut TcpStream,
+    client: &MusicClient,
+    stream: &Stream,
+    range: Option<&str>,
+    variant: Option<&str>,
+) -> io::Result<()> {
+    let (mut media_url, mime, _itag) =
+        playback_source(stream, variant).map_err(io::Error::other)?;
+    let video_id = stream.video_id.clone();
+    let requested = ClientRange::parse(range);
+    let (start, first) =
+        match first_media_window(client, &mut media_url, &video_id, variant, &requested) {
+            Ok(first) => first,
+            Err(error) => return write_plain(connection, 502, &error.to_string()),
+        };
+    let total = match upstream_total(&first) {
+        Some(total) => total,
+        None => content_length(&first).unwrap_or(0),
+    };
+    if total == 0 {
+        return write_plain(connection, 502, "media came back without a size");
+    }
+    let end = requested.end.unwrap_or(total - 1).min(total - 1);
+    write_stream_head(connection, &mime, start, end, total)?;
+    let mut offset = start + copy_body(connection, first)?;
+    let mut refreshes = 0;
+    while offset <= end {
+        match open_window_chain(client, &media_url, offset, Some(end), refreshes) {
+            Ok(next) => {
+                let copied = copy_body(connection, next)?;
+                if copied == 0 {
+                    break;
+                }
+                offset += copied;
+                refreshes = 0;
+                if offset <= end {
+                    thread::sleep(Duration::from_millis(120));
+                }
+            }
+            Err(WindowAction::RefreshUrl) => {
+                if !refresh_media_url(client, &video_id, variant, &mut media_url, &mut refreshes) {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    Ok(())
+}
+
+fn first_media_window(
+    client: &MusicClient,
+    media_url: &mut String,
+    video_id: &str,
+    variant: Option<&str>,
+    requested: &ClientRange,
+) -> io::Result<(u64, reqwest::blocking::Response)> {
+    let mut refreshes = 0;
+    loop {
+        let start = match requested.suffix {
+            Some(suffix) => match probe_total(client, media_url) {
+                Ok(total) => total.saturating_sub(suffix),
+                Err(error) => {
+                    if refresh_media_url(client, video_id, variant, media_url, &mut refreshes) {
+                        continue;
+                    }
+                    return Err(error);
+                }
+            },
+            None => requested.start,
+        };
+        match open_window_chain(client, media_url, start, None, refreshes) {
+            Ok(response) => return Ok((start, response)),
+            Err(WindowAction::RefreshUrl)
+                if refresh_media_url(client, video_id, variant, media_url, &mut refreshes) =>
+            {
+                continue;
+            }
+            Err(_) => return Err(io::Error::other("media returned HTTP 403")),
+        }
+    }
+}
+
+/// Client `Range`: an offset plus an optional inclusive end, or a suffix
+/// length (`bytes=-1024`) that only resolves once the track size is known.
+struct ClientRange {
+    start: u64,
+    end: Option<u64>,
+    suffix: Option<u64>,
+}
+
+impl ClientRange {
+    fn parse(header: Option<&str>) -> Self {
+        let Some(raw) = header
+            .map(str::trim)
+            .and_then(|value| value.strip_prefix("bytes="))
+        else {
+            return Self::from_start(0);
+        };
+        let Some((start, end)) = raw.split_once('-') else {
+            return Self::from_start(0);
+        };
+        if start.is_empty() {
+            return Self {
+                suffix: end.parse::<u64>().ok().filter(|length| *length > 0),
+                ..Self::from_start(0)
+            };
+        }
+        Self {
+            start: start.parse::<u64>().unwrap_or(0),
+            end: end.parse::<u64>().ok(),
+            suffix: None,
+        }
+    }
+
+    fn from_start(start: u64) -> Self {
+        Self {
+            start,
+            end: None,
+            suffix: None,
+        }
+    }
+}
+
+/// A suffix probe needs the size up front; `bytes=0-0` answers it in one
+/// fast round trip instead of downloading a window first.
+fn probe_total(client: &MusicClient, media_url: &str) -> io::Result<u64> {
+    let response = client
+        .open_media(media_url, "bytes=0-0")
+        .map_err(io::Error::other)?;
+    upstream_total(&response).ok_or_else(|| {
+        io::Error::other(format!(
+            "media probe returned no content-range (HTTP {})",
+            response.status().as_u16()
+        ))
+    })
+}
+
+fn upstream_total(response: &reqwest::blocking::Response) -> Option<u64> {
+    let raw = response.headers().get("content-range")?.to_str().ok()?;
+    raw.rsplit('/').next()?.parse::<u64>().ok()
+}
+
+fn content_length(response: &reqwest::blocking::Response) -> Option<u64> {
+    response
+        .headers()
+        .get("content-length")?
+        .to_str()
+        .ok()?
+        .parse::<u64>()
+        .ok()
+}
+
+fn copy_body(
+    connection: &mut TcpStream,
+    mut upstream: reqwest::blocking::Response,
+) -> io::Result<u64> {
+    let mut written = 0_u64;
+    let mut chunk = [0_u8; 64 * 1024];
+    loop {
+        let read = upstream.read(&mut chunk)?;
+        if read == 0 {
+            return Ok(written);
+        }
+        connection.write_all(&chunk[..read])?;
+        written += read as u64;
+    }
+}
+
+fn write_stream_head(
+    connection: &mut TcpStream,
+    mime: &str,
+    start: u64,
+    end: u64,
+    total: u64,
+) -> io::Result<()> {
+    let partial = start != 0 || end + 1 < total;
+    let status = if partial {
+        "206 Partial Content"
+    } else {
+        "200 OK"
+    };
+    let mut head = format!("HTTP/1.1 {status}\r\n");
+    head.push_str(&format!("Content-Type: {mime}\r\n"));
+    head.push_str("Accept-Ranges: bytes\r\n");
+    head.push_str("Access-Control-Allow-Origin: *\r\n");
+    head.push_str("Access-Control-Expose-Headers: content-range, content-length, content-type\r\n");
+    head.push_str("Cache-Control: no-store\r\n");
+    if partial {
+        head.push_str(&format!("Content-Range: bytes {start}-{end}/{total}\r\n"));
+    }
+    head.push_str(&format!("Content-Length: {}\r\n", end - start + 1));
+    head.push_str("Connection: close\r\n\r\n");
+    connection.write_all(head.as_bytes())
 }
 
 fn write_body(

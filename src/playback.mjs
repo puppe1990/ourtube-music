@@ -25,3 +25,25 @@ export function syncPlayPauseIcons(playEl, pauseEl, playing) {
 export function playPauseAriaLabel(playing) {
   return playing ? 'Pausar' : 'Tocar'
 }
+
+export const STALL_RESUME_MS = 2000
+export const STALL_RESUME_LIMIT = 3
+
+/// googlevideo 403 mid-track closes the proxy body short of Content-Length;
+/// `<audio>` stays playing with no samples. Reload /audio from currentTime.
+export function shouldResumeStall({ paused, ended, currentTime, duration, waitingMs, attempts }) {
+  if (paused || ended) return false
+  if ((attempts ?? 0) >= STALL_RESUME_LIMIT) return false
+  if ((waitingMs ?? 0) < STALL_RESUME_MS) return false
+  if (Number.isFinite(duration) && duration > 0 && currentTime >= duration - 0.5) return false
+  return true
+}
+
+export function stallResumeSrc(audioBase, { now = 0, variantFallback = false } = {}) {
+  const absolute = /^https?:/i.test(audioBase)
+  const url = new URL(audioBase, 'http://ourtube.local')
+  url.searchParams.set('resume', String(now))
+  if (variantFallback) url.searchParams.set('variant', 'webm')
+  if (absolute) return url.toString()
+  return `${url.pathname}${url.search}`
+}

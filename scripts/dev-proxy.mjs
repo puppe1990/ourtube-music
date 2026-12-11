@@ -201,18 +201,23 @@ async function proxyCommand(command, request, response) {
   }
 }
 
-// googlevideo 403s spans above ~1 MiB, so the proxy downloads the whole track
-// once in shrinking windows and serves byte ranges from memory.
+// googlevideo 403s spans above ~1 MiB, so pinned downloads walk the track in
+// shrinking windows. Playback streams instead (see streamMedia).
 const RANGE_WINDOWS = [256 * 1024, 64 * 1024, 16 * 1024]
-const MEDIA_TTL_MS = 15 * 60 * 1000
-const mediaCache = new Map()
 
 function parseRange(header, total) {
-  const match = /^bytes=(\d+)-(\d*)$/.exec(header ?? '')
+  const match = /^bytes=(\d*)-(\d*)$/.exec(header ?? '')
   if (!match) return { start: 0, end: total }
-  const start = Number(match[1])
+  const [, rawStart, rawEnd] = match
+  // WKWebView probes `bytes=-1024` to size the track; a 416 made it drop the
+  // source (probed 2026-11-27).
+  if (rawStart === '') {
+    const suffix = rawEnd === '' ? 0 : Math.min(Number(rawEnd), total)
+    return suffix === 0 ? null : { start: total - suffix, end: total }
+  }
+  const start = Number(rawStart)
   if (start >= total) return null
-  const end = match[2] === '' ? total : Math.min(Number(match[2]) + 1, total)
+  const end = rawEnd === '' ? total : Math.min(Number(rawEnd) + 1, total)
   return end <= start ? null : { start, end }
 }
 
@@ -481,6 +486,116 @@ function debugMedia(message) {
   if (process.env.OURTUBE_DEBUG) console.log(`[media] ${message}`)
 }
 
+function delay(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+// Buffering the whole track left `<audio>` silent for 15–26 s on a cold play
+// (probed 2026-11-27). Forward each CDN window as it arrives instead.
+// A 1 MiB window then 403 closed the body short of Content-Length and the
+// dock kept running silent; stay on 256/64/16 KiB and refresh the signed URL.
+async function streamMedia(url, rangeHeader, response, mime, refreshUrl) {
+  let mediaUrl = url
+  let start = 0
+  let end = null
+  const suffix = /^bytes=-(\d+)$/.exec(rangeHeader ?? '')
+  if (suffix) {
+    const total = await mediaTotal(mediaUrl)
+    if (!total) throw new Error('media has no size')
+    start = Math.max(total - Number(suffix[1]), 0)
+    end = total - 1
+  } else {
+    const closed = /^bytes=(\d+)-(\d*)$/.exec(rangeHeader ?? '')
+    if (closed) {
+      start = Number(closed[1])
+      end = closed[2] === '' ? null : Number(closed[2])
+    }
+  }
+  const first = await openSizedWindow(mediaUrl, start)
+  if (!first?.ok) throw new Error(`media returned HTTP ${first?.status ?? 0}`)
+  const total = contentTotal(first.headers.get('content-range'))
+  if (!total) throw new Error('media has no size')
+  end = Math.min(end ?? total - 1, total - 1)
+  const partial = start !== 0 || end + 1 < total
+  response.writeHead(partial ? 206 : 200, {
+    'content-type': mime,
+    'accept-ranges': 'bytes',
+    'content-range': `bytes ${start}-${end}/${total}`,
+    'content-length': end - start + 1,
+    'cache-control': 'no-store',
+  })
+  let offset = start + (await pipeWindow(first, response))
+  let refreshes = 0
+  while (offset <= end) {
+    let next = await openSizedWindow(mediaUrl, offset, end)
+    while (!next && refreshes < 4) {
+      refreshes += 1
+      await delay(800 * refreshes)
+      mediaUrl = (await refreshUrl()) || mediaUrl
+      next = await openSizedWindow(mediaUrl, offset, end)
+    }
+    if (!next?.ok) break
+    const copied = await pipeWindow(next, response)
+    if (copied === 0) break
+    offset += copied
+    refreshes = 0
+    if (offset <= end) await delay(120)
+  }
+  response.end()
+}
+
+async function openSizedWindow(url, start, end = start + RANGE_WINDOWS[0] - 1) {
+  for (const size of RANGE_WINDOWS) {
+    const windowEnd = Math.min(start + size - 1, end)
+    const next = await openWindow(url, start, windowEnd)
+    if (next.ok) return next
+    if (next.status !== 403) return null
+  }
+  return null
+}
+
+async function openWindow(url, start, end) {
+  return fetch(url, {
+    headers: { 'user-agent': ANDROID_USER_AGENT, range: `bytes=${start}-${end}` },
+  })
+}
+
+async function mediaTotal(url) {
+  const probe = await fetch(url, {
+    headers: { 'user-agent': ANDROID_USER_AGENT, range: 'bytes=0-0' },
+  })
+  return contentTotal(probe.headers.get('content-range'))
+}
+
+function contentTotal(contentRange) {
+  return Number(/\/(\d+)$/.exec(contentRange ?? '')?.[1] ?? 0) || 0
+}
+
+async function pipeWindow(upstream, response) {
+  if (!upstream.body) return 0
+  let written = 0
+  for await (const chunk of upstream.body) {
+    response.write(chunk)
+    written += chunk.length
+  }
+  return written
+}
+
+async function resolveMediaSource(videoId, variant) {
+  const upstream = upstreamRequest('music_stream', { videoId })
+  const playerResponse = await fetch(upstream.url, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'user-agent': upstream.userAgent,
+      cookie: authCookies(),
+    },
+    body: JSON.stringify(upstream.body),
+  })
+  const stream = parseCommand('music_stream', await playerResponse.json(), { variant })
+  return playbackSource(stream, variant || undefined)
+}
+
 async function proxyAudio(videoId, variant, request, response) {
   try {
     const disk = offline.readMedia(videoId)
@@ -502,42 +617,17 @@ async function proxyAudio(videoId, variant, request, response) {
       response.end(body)
       return
     }
-    const key = `${videoId}:${variant}`
-    let entry = mediaCache.get(key)
-    if (!entry || Date.now() - entry.at > MEDIA_TTL_MS) {
-      const upstream = upstreamRequest('music_stream', { videoId })
-      const playerResponse = await fetch(upstream.url, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          'user-agent': upstream.userAgent,
-          cookie: authCookies(),
-        },
-        body: JSON.stringify(upstream.body),
-      })
-      const stream = parseCommand('music_stream', await playerResponse.json(), { variant })
-      const source = playbackSource(stream, variant || undefined)
-      const bytes = await downloadMedia(source.url)
-      entry = { mime: source.mimeType, bytes, at: Date.now() }
-      mediaCache.set(key, entry)
-    }
-    const slice = parseRange(request.headers.range, entry.bytes.length)
-    if (!slice) {
-      response.writeHead(416, { 'content-type': 'text/plain' }).end('range not satisfiable')
-      return
-    }
-    const body = entry.bytes.subarray(slice.start, slice.end)
-    const partial = slice.start !== 0 || slice.end !== entry.bytes.length
-    response.writeHead(partial ? 206 : 200, {
-      'content-type': entry.mime,
-      'accept-ranges': 'bytes',
-      'content-range': `bytes ${slice.start}-${slice.end - 1}/${entry.bytes.length}`,
-      'content-length': body.length,
-      'cache-control': 'no-store',
+    const source = await resolveMediaSource(videoId, variant)
+    await streamMedia(source.url, request.headers.range, response, source.mimeType, async () => {
+      const fresh = await resolveMediaSource(videoId, variant)
+      return fresh.url
     })
-    response.end(body)
   } catch (error) {
-    response.writeHead(502, { 'content-type': 'text/plain' }).end(`audio failed: ${error.message}`)
+    if (response.headersSent) response.end()
+    else
+      response
+        .writeHead(502, { 'content-type': 'text/plain' })
+        .end(`audio failed: ${error.message}`)
   }
 }
 

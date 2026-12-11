@@ -2,7 +2,15 @@ import { faker } from '@faker-js/faker'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { playPauseAriaLabel, playbackSource, syncPlayPauseIcons } from '../src/playback.mjs'
+import { readFileSync } from 'node:fs'
+
+import {
+  playPauseAriaLabel,
+  playbackSource,
+  shouldResumeStall,
+  stallResumeSrc,
+  syncPlayPauseIcons,
+} from '../src/playback.mjs'
 
 faker.seed(18)
 
@@ -87,4 +95,55 @@ test('syncPlayPauseIcons restores the play glyph when audio is paused', () => {
 test('playPauseAriaLabel names the action the dock button will perform', () => {
   assert.equal(playPauseAriaLabel(true), 'Pausar')
   assert.equal(playPauseAriaLabel(false), 'Tocar')
+})
+
+test('shouldResumeStall reloads when the stream is playing but starved', () => {
+  assert.equal(
+    shouldResumeStall({
+      paused: false,
+      ended: false,
+      currentTime: 42,
+      duration: 180,
+      waitingMs: 2000,
+      attempts: 0,
+    }),
+    true,
+  )
+})
+
+test('shouldResumeStall leaves a paused, ended or exhausted stall alone', () => {
+  const starved = {
+    paused: false,
+    ended: false,
+    currentTime: 42,
+    duration: 180,
+    waitingMs: 2000,
+    attempts: 0,
+  }
+  assert.equal(shouldResumeStall({ ...starved, paused: true }), false)
+  assert.equal(shouldResumeStall({ ...starved, ended: true }), false)
+  assert.equal(shouldResumeStall({ ...starved, waitingMs: 500 }), false)
+  assert.equal(shouldResumeStall({ ...starved, attempts: 3 }), false)
+  assert.equal(shouldResumeStall({ ...starved, currentTime: 179.8 }), false)
+})
+
+test('stallResumeSrc cache-busts /audio so the proxy fetches a fresh googlevideo URL', () => {
+  const now = faker.number.int({ min: 1_700_000_000_000, max: 1_800_000_000_000 })
+  const videoId = faker.string.alphanumeric(11)
+  assert.equal(
+    stallResumeSrc(`http://127.0.0.1:4312/audio/${videoId}`, { now }),
+    `http://127.0.0.1:4312/audio/${videoId}?resume=${now}`,
+  )
+  assert.equal(
+    stallResumeSrc(`/audio/${videoId}`, { now, variantFallback: true }),
+    `/audio/${videoId}?resume=${now}&variant=webm`,
+  )
+})
+
+test('the dock reloads /audio when the stream stalls mid-track', () => {
+  const app = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8')
+  assert.match(app, /addEventListener\('waiting'/)
+  assert.match(app, /addEventListener\('stalled'/)
+  assert.match(app, /shouldResumeStall/)
+  assert.match(app, /stallResumeSrc/)
 })
