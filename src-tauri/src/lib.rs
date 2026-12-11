@@ -6,3 +6,4 @@ pub mod lastfm;
 pub mod lrclib;
 pub mod offline;
 pub mod session;
+pub mod stream_windows;

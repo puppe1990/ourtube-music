@@ -29,7 +29,13 @@ import {
   shareLyricsText,
 } from '/src/lyrics.mjs'
 import { largerCoverUrl, nowPlayingAriaLabel, syncNowPlayingGlyphs } from '/src/nowPlaying.mjs'
-import { playPauseAriaLabel, syncPlayPauseIcons } from '/src/playback.mjs'
+import {
+  playPauseAriaLabel,
+  shouldResumeStall,
+  stallResumeSrc,
+  STALL_RESUME_MS,
+  syncPlayPauseIcons,
+} from '/src/playback.mjs'
 import {
   followingTrack,
   nextRepeatMode,
@@ -83,6 +89,8 @@ const state = {
   lastfm: { connected: false, username: '', pending: false, hasKeys: false },
   repeat: 'off',
   shuffle: false,
+  resumeAt: null,
+  stallAttempts: 0,
 }
 
 const $ = (selector) => document.querySelector(selector)
@@ -438,6 +446,50 @@ function refreshPlayPauseIcon() {
   dom.playPause.setAttribute('aria-label', playPauseAriaLabel(playing))
 }
 
+let stallTimer
+
+function clearStallWatch() {
+  clearTimeout(stallTimer)
+  stallTimer = undefined
+}
+
+function onAudioFlowing() {
+  clearStallWatch()
+  state.stallAttempts = 0
+  refreshPlayPauseIcon()
+}
+
+function onAudioStarved() {
+  if (stallTimer) return
+  stallTimer = setTimeout(tryResumeStall, STALL_RESUME_MS)
+}
+
+function tryResumeStall() {
+  stallTimer = undefined
+  if (!state.audioBase) return
+  if (
+    !shouldResumeStall({
+      paused: dom.audio.paused,
+      ended: dom.audio.ended,
+      currentTime: dom.audio.currentTime,
+      duration: dom.audio.duration,
+      waitingMs: STALL_RESUME_MS,
+      attempts: state.stallAttempts ?? 0,
+    })
+  ) {
+    return
+  }
+  state.stallAttempts = (state.stallAttempts ?? 0) + 1
+  state.resumeAt = dom.audio.currentTime
+  setStatus('retomando áudio…')
+  dom.audio.src = stallResumeSrc(state.audioBase, {
+    now: Date.now(),
+    variantFallback: state.variantFallback,
+  })
+  dom.audio.load()
+  dom.audio.play().catch(() => setStatus('áudio indisponível', 'error'))
+}
+
 function paintCatalogLabel(el, text, href) {
   el.innerHTML = catalogLabelHtml(text, href)
 }
@@ -590,6 +642,9 @@ async function play(track, queue) {
   dom.art.src = current.thumbnail || ''
   refreshNowPlayingCover()
   setStatus('resolvendo áudio…')
+  state.resumeAt = null
+  state.stallAttempts = 0
+  clearStallWatch()
   refreshHeart()
 
   try {
@@ -1663,8 +1718,13 @@ function wireEvents() {
     step(1)
   })
   dom.audio.addEventListener('play', refreshPlayPauseIcon)
-  dom.audio.addEventListener('playing', refreshPlayPauseIcon)
-  dom.audio.addEventListener('pause', refreshPlayPauseIcon)
+  dom.audio.addEventListener('playing', onAudioFlowing)
+  dom.audio.addEventListener('pause', () => {
+    clearStallWatch()
+    refreshPlayPauseIcon()
+  })
+  dom.audio.addEventListener('waiting', onAudioStarved)
+  dom.audio.addEventListener('stalled', onAudioStarved)
   dom.audio.addEventListener('error', () => {
     if (!state.audioBase || state.variantFallback) {
       setStatus('áudio indisponível para esta faixa', 'error')
@@ -1676,6 +1736,11 @@ function wireEvents() {
     dom.audio.play().catch(() => setStatus('áudio indisponível para esta faixa', 'error'))
   })
   dom.audio.addEventListener('loadedmetadata', () => {
+    if (Number.isFinite(state.resumeAt) && state.resumeAt > 0) {
+      const resumeAt = state.resumeAt
+      state.resumeAt = null
+      dom.audio.currentTime = resumeAt
+    }
     if (Number.isFinite(dom.audio.duration))
       dom.total.textContent = formatDuration(dom.audio.duration)
   })

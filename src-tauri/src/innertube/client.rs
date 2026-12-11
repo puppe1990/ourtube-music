@@ -408,8 +408,24 @@ impl MusicClient {
             .unwrap_or_default())
     }
 
+    /// Opens one googlevideo byte range as a streaming response. The proxy
+    /// forwards the body as it arrives: buffering the whole track first left
+    /// the `<audio>` silent for 15–26 s on a cold play (probed 2026-11-27).
+    pub fn open_media(
+        &self,
+        media_url: &str,
+        range: &str,
+    ) -> Result<reqwest::blocking::Response, String> {
+        self.http
+            .get(media_url)
+            .header("user-agent", ANDROID_USER_AGENT)
+            .header("range", range)
+            .send()
+            .map_err(|error| format!("GET media failed: {error}"))
+    }
+
     /// Downloads the whole track in 1 MiB windows (the CDN rejects bigger
-    /// spans) so the proxy can serve seekable byte ranges from memory.
+    /// spans) so offline pins can store one muxed file per track.
     pub fn fetch_media(
         &self,
         video_id: &str,

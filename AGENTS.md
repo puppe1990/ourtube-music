@@ -57,12 +57,18 @@ ANDROID_VR agora responde `LOGIN_REQUIRED`. Não troque isso sem testar o
 
 - O `/player` tenta ANDROID e cai para IOS. O `<audio>` toca o MP4 progressivo
   itag 18 (muxed); o AAC adaptativo só entra se o muxed não vier.
-- O proxy baixa a faixa inteira em janelas de 256/64/16 KB com pausa de 120 ms e
-  backoff em 403 (o CDN limita rajadas e recusa spans > ~256 KB), guarda em
-  memória por 15 min e serve `Range` local — o `<audio>` toca e busca normal.
+- O proxy resolve a URL e repassa o `Range` do cliente ao CDN em janelas de
+  256/64/16 KiB, escrevendo cada chunk na hora (`open_media`). Baixar a faixa
+  inteira antes de responder deixava o `<audio>` mudo por 15–26 s no play frio
+  (sondado em 27/11/2026); não volte a bufferizar. 1 MiB no meio da faixa 403
+  e o dock ficava tocando mudo (Content-Length incompleto). 403 encolhe a
+  janela, depois pede URL nova ao `/player` (até 4 vezes). O `<audio>` em
+  `waiting`/`stalled` recarrega `/audio` a partir do `currentTime`.
+  `bytes=-N` (probe de tamanho do WKWebView) é respondido em 206; antes dava
+  416 e o webview desistia da faixa.
   Faixas pinadas em Downloads ficam em `<app_config_dir>/offline/` (`index.json` +
-  `media/{videoId}.m4a`, modo `0600`). O `/audio/{videoId}` serve o disco primeiro,
-  depois o RAM, depois o CDN. Álbum baixa faixa a faixa (JS), sem rajada no CDN.
+  `media/{videoId}.m4a`, modo `0600`). O `/audio/{videoId}` serve o disco
+  primeiro, depois o CDN. Álbum baixa faixa a faixa (JS), sem rajada no CDN.
 - googlevideo GET usa o UA do app Android e não manda Cookie (a captura oficial
   também não manda). 403 ainda pode aparecer em parte do catálogo.
 
@@ -86,6 +92,8 @@ ANDROID_VR agora responde `LOGIN_REQUIRED`. Não troque isso sem testar o
 | `src-tauri/src/innertube/parsers.rs`   | JSON → modelo (funções puras, testadas)          |
 | `src-tauri/src/innertube/client.rs`    | corpo da requisição + HTTP blocking              |
 | `src-tauri/src/commands.rs`            | comandos Tauri (blocking pool)                   |
+| `src-tauri/src/audio_proxy.rs`         | proxy localhost Range → googlevideo              |
+| `src-tauri/src/stream_windows.rs`      | janelas 256/64/16 KiB + refresh de URL no 403    |
 | `src-tauri/src/offline.rs`             | índice + arquivos muxed do cache pessoal         |
 | `src/`                                 | domínio JS puro (format, queue, api, offline, …) |
 | `web/`                                 | UI (index.html, app.js, style.css)               |
