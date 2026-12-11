@@ -18,10 +18,14 @@ import { followHomeContinuations } from '../src/homeFeed.mjs'
 import { overlaySyncedLyrics } from '../src/lyrics.mjs'
 import { fetchSyncedLyrics } from '../src/lrclib.mjs'
 import {
-  ANDROID_USER_AGENT,
+  PLAYER_CLIENTS,
   WEB_USER_AGENT,
+  YOUTUBE_ORIGIN,
   innertubeSessionHeaders,
+  mediaUserAgent,
+  playerRequest,
   upstreamRequest,
+  visitorDataFromHtml,
 } from '../src/devUpstream.mjs'
 import { createLastFmNode } from '../src/lastfmNode.mjs'
 import { createOfflineNode, sanitizeVideoId } from '../src/offlineNode.mjs'
@@ -160,6 +164,12 @@ async function proxyCommand(command, request, response) {
       return
     }
     await credentialsForInnertube()
+    if (command === 'music_stream') {
+      const stream = await resolvePlayerStream(args.videoId, args.variant)
+      response.writeHead(200, { 'content-type': 'application/json; charset=utf-8' })
+      response.end(JSON.stringify(stream))
+      return
+    }
     const upstream = upstreamRequest(command, args)
     const upstreamResponse = await fetch(upstream.url, {
       method: 'POST',
@@ -244,19 +254,47 @@ function clock(seconds) {
   return `${Math.floor(value / 60)}:${String(Math.floor(value % 60)).padStart(2, '0')}`
 }
 
+let cachedVisitor = ''
+
+async function loadVisitorData(videoId) {
+  if (cachedVisitor) return cachedVisitor
+  const embed = await fetch(`${YOUTUBE_ORIGIN}/embed/${videoId}`, {
+    headers: { 'user-agent': WEB_USER_AGENT },
+  })
+  const html = await embed.text()
+  cachedVisitor = visitorDataFromHtml(html) || ''
+  return cachedVisitor
+}
+
+async function resolvePlayerStream(videoId, variant) {
+  const visitorData = await loadVisitorData(videoId)
+  let lastError
+  for (const client of PLAYER_CLIENTS) {
+    const cookies = client === 'ANDROID_VR' ? undefined : authCookies()
+    const upstream = playerRequest(videoId, { client, visitorData, cookies })
+    try {
+      const playerResponse = await fetch(upstream.url, {
+        method: 'POST',
+        headers: upstream.headers,
+        body: JSON.stringify(upstream.body),
+      })
+      if (!playerResponse.ok) {
+        lastError = new Error(`player ${client} HTTP ${playerResponse.status}`)
+        continue
+      }
+      const stream = parseCommand('music_stream', await playerResponse.json(), { variant })
+      playbackSource(stream, variant || undefined)
+      return stream
+    } catch (error) {
+      lastError = error
+    }
+  }
+  throw lastError || new Error(`player "${videoId}" failed`)
+}
+
 async function fetchTrackBytes(videoId) {
   await credentialsForInnertube()
-  const upstream = upstreamRequest('music_stream', { videoId })
-  const playerResponse = await fetch(upstream.url, {
-    method: 'POST',
-    headers: {
-      'content-type': 'application/json',
-      'user-agent': upstream.userAgent,
-      cookie: authCookies(),
-    },
-    body: JSON.stringify(upstream.body),
-  })
-  const stream = parseCommand('music_stream', await playerResponse.json(), { variant: 'muxed' })
+  const stream = await resolvePlayerStream(videoId, 'muxed')
   const source = playbackSource(stream, 'muxed')
   const bytes = await downloadMedia(source.url)
   return { stream, bytes }
@@ -454,7 +492,7 @@ async function downloadMedia(url) {
     for (const size of RANGE_WINDOWS) {
       const candidate = await fetch(url, {
         headers: {
-          'user-agent': ANDROID_USER_AGENT,
+          'user-agent': mediaUserAgent(url),
           range: `bytes=${offset}-${offset + size - 1}`,
         },
       })
@@ -511,7 +549,8 @@ async function streamMedia(url, rangeHeader, response, mime, refreshUrl) {
       end = closed[2] === '' ? null : Number(closed[2])
     }
   }
-  const first = await openSizedWindow(mediaUrl, start)
+  const sizeIndex = { value: 0 }
+  const first = await openSizedWindow(mediaUrl, start, start + RANGE_WINDOWS[0] - 1, sizeIndex)
   if (!first?.ok) throw new Error(`media returned HTTP ${first?.status ?? 0}`)
   const total = contentTotal(first.headers.get('content-range'))
   if (!total) throw new Error('media has no size')
@@ -527,12 +566,12 @@ async function streamMedia(url, rangeHeader, response, mime, refreshUrl) {
   let offset = start + (await pipeWindow(first, response))
   let refreshes = 0
   while (offset <= end) {
-    let next = await openSizedWindow(mediaUrl, offset, end)
+    let next = await openSizedWindow(mediaUrl, offset, end, sizeIndex)
     while (!next && refreshes < 4) {
       refreshes += 1
       await delay(800 * refreshes)
       mediaUrl = (await refreshUrl()) || mediaUrl
-      next = await openSizedWindow(mediaUrl, offset, end)
+      next = await openSizedWindow(mediaUrl, offset, end, sizeIndex)
     }
     if (!next?.ok) break
     const copied = await pipeWindow(next, response)
@@ -544,25 +583,39 @@ async function streamMedia(url, rangeHeader, response, mime, refreshUrl) {
   response.end()
 }
 
-async function openSizedWindow(url, start, end = start + RANGE_WINDOWS[0] - 1) {
-  for (const size of RANGE_WINDOWS) {
+function windowMatchesOffset(offset, contentRange) {
+  const start = Number(/^bytes (\d+)-/.exec(contentRange ?? '')?.[1])
+  if (Number.isFinite(start)) return start === offset
+  return offset === 0
+}
+
+async function openSizedWindow(
+  url,
+  start,
+  end = start + RANGE_WINDOWS[0] - 1,
+  sizeIndex = { value: 0 },
+) {
+  while (sizeIndex.value < RANGE_WINDOWS.length) {
+    const size = RANGE_WINDOWS[sizeIndex.value]
     const windowEnd = Math.min(start + size - 1, end)
     const next = await openWindow(url, start, windowEnd)
-    if (next.ok) return next
-    if (next.status !== 403) return null
+    const aligned = next.ok && windowMatchesOffset(start, next.headers.get('content-range'))
+    if (aligned) return next
+    if (next.status !== 403 && !next.ok) return null
+    sizeIndex.value += 1
   }
   return null
 }
 
 async function openWindow(url, start, end) {
   return fetch(url, {
-    headers: { 'user-agent': ANDROID_USER_AGENT, range: `bytes=${start}-${end}` },
+    headers: { 'user-agent': mediaUserAgent(url), range: `bytes=${start}-${end}` },
   })
 }
 
 async function mediaTotal(url) {
   const probe = await fetch(url, {
-    headers: { 'user-agent': ANDROID_USER_AGENT, range: 'bytes=0-0' },
+    headers: { 'user-agent': mediaUserAgent(url), range: 'bytes=0-0' },
   })
   return contentTotal(probe.headers.get('content-range'))
 }
@@ -582,17 +635,7 @@ async function pipeWindow(upstream, response) {
 }
 
 async function resolveMediaSource(videoId, variant) {
-  const upstream = upstreamRequest('music_stream', { videoId })
-  const playerResponse = await fetch(upstream.url, {
-    method: 'POST',
-    headers: {
-      'content-type': 'application/json',
-      'user-agent': upstream.userAgent,
-      cookie: authCookies(),
-    },
-    body: JSON.stringify(upstream.body),
-  })
-  const stream = parseCommand('music_stream', await playerResponse.json(), { variant })
+  const stream = await resolvePlayerStream(videoId, variant)
   return playbackSource(stream, variant || undefined)
 }
 

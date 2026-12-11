@@ -1,6 +1,17 @@
+/// WKWebView `<audio src>` cannot decode DASH `ftypdash` (itag 140). When
+/// ANDROID drops muxed itag 18 the dock still "plays" with no samples.
+/// Disk m4a and itag 18 stay on `<audio src>`.
+export function needsMediaSource(stream) {
+  if (stream?.fallbackUrl) return false
+  const itag = Number(stream?.itag)
+  if (!itag || itag === 18) return false
+  return String(stream?.mimeType || '').startsWith('audio/mp4')
+}
+
 /// Picks the googlevideo URL that a bare `<audio>` element can actually
 /// decode. Adaptive itag 140 is DASH (`ftypdash`) and WKWebView rejects it;
 /// ANDROID itag 18 is progressive (`ftypmp42`, probed 2026-11-05).
+
 export function playbackSource(stream, variant) {
   if (variant === 'webm') {
     return { url: stream.audioUrl, mimeType: stream.mimeType, itag: stream.itag }

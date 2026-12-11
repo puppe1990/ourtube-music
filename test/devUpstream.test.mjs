@@ -4,10 +4,17 @@ import test from 'node:test'
 
 import {
   ANDROID_USER_AGENT,
+  PLAYER_CLIENTS,
+  VR_USER_AGENT,
   WEB_USER_AGENT,
+  YOUTUBE_ORIGIN,
+  attachesCookies,
   innertubeSessionHeaders,
+  mediaUserAgent,
+  playerRequest,
   signsWithSapisid,
   upstreamRequest,
+  visitorDataFromHtml,
 } from '../src/devUpstream.mjs'
 
 faker.seed(11)
@@ -69,17 +76,72 @@ test('queue reads the watch-next panel', () => {
   assert.equal(request.body.videoId, videoId)
 })
 
-test('stream starts with the ANDROID client (itag 18 muxed)', () => {
+test('stream starts with ANDROID_VR (itag 18 muxed with ratebypass)', () => {
   const videoId = faker.string.alphanumeric(11)
 
   const request = upstreamRequest('music_stream', { videoId })
+  const client = request.body.context.client
 
   assert.equal(request.endpoint, '/youtubei/v1/player')
-  assert.equal(request.body.context.client.clientName, 'ANDROID')
-  assert.equal(request.body.context.client.osName, 'Android')
-  assert.equal(request.body.context.client.androidSdkVersion, 30)
+  assert.equal(request.url, `${YOUTUBE_ORIGIN}/youtubei/v1/player?prettyPrint=false`)
+  assert.equal(client.clientName, 'ANDROID_VR')
+  assert.equal(client.clientVersion, '1.65.10')
+  assert.equal(client.osVersion, '12L')
+  assert.equal(client.deviceMake, 'Oculus')
+  assert.equal(client.androidSdkVersion, 32)
+  assert.equal(client.userAgent, VR_USER_AGENT)
   assert.equal(request.body.contentCheckOk, true)
-  assert.equal(request.userAgent, 'com.google.android.youtube/20.10.4 (Linux; U; Android 11) gzip')
+  assert.equal(request.userAgent, VR_USER_AGENT)
+})
+
+test('player clients try VR then ANDROID then IOS', () => {
+  assert.deepEqual(PLAYER_CLIENTS, ['ANDROID_VR', 'ANDROID', 'IOS'])
+})
+
+test('ANDROID_VR player request posts to www.youtube.com with visitorData', () => {
+  const videoId = faker.string.alphanumeric(11)
+  const visitorData = `Cg${faker.string.alphanumeric(80)}`
+
+  const request = playerRequest(videoId, { client: 'ANDROID_VR', visitorData })
+
+  assert.equal(request.url.startsWith(`${YOUTUBE_ORIGIN}/youtubei/v1/player`), true)
+  assert.equal(request.body.context.client.visitorData, visitorData)
+  assert.equal(request.headers['x-youtube-client-name'], '28')
+  assert.equal(request.headers['x-youtube-client-version'], '1.65.10')
+  assert.equal(request.headers['x-goog-visitor-id'], visitorData)
+  assert.equal(request.headers.origin, YOUTUBE_ORIGIN)
+  assert.equal(request.headers.cookie, undefined)
+})
+
+test('ANDROID player request still uses music.youtube.com cookies', () => {
+  const videoId = faker.string.alphanumeric(11)
+  const cookies = `SAPISID=${faker.string.alphanumeric(24)}`
+
+  const request = playerRequest(videoId, { client: 'ANDROID', cookies })
+
+  assert.match(request.url, /^https:\/\/music\.youtube\.com\/youtubei\/v1\/player/)
+  assert.equal(request.body.context.client.clientName, 'ANDROID')
+  assert.equal(request.headers.cookie, cookies)
+  assert.equal(request.headers.authorization, undefined)
+})
+
+test('visitorDataFromHtml reads ytcfg VISITOR_DATA and ignores the short cookie', () => {
+  const visitorData = `Cg${faker.string.alphanumeric(80)}`
+  const html = `<script>ytcfg.set({"VISITOR_DATA":"${visitorData}"});</script> VISITOR_INFO1_LIVE=abcdefghijk`
+
+  assert.equal(visitorDataFromHtml(html), visitorData)
+  assert.equal(visitorDataFromHtml('VISITOR_INFO1_LIVE=abcdefghijk; "visitorData":"short"'), null)
+})
+
+test('mediaUserAgent follows the googlevideo client flag', () => {
+  assert.equal(
+    mediaUserAgent('https://googlevideo.com/videoplayback?c=ANDROID_VR&itag=18'),
+    VR_USER_AGENT,
+  )
+  assert.equal(
+    mediaUserAgent('https://googlevideo.com/videoplayback?c=ANDROID&itag=140'),
+    ANDROID_USER_AGENT,
+  )
 })
 
 test('suggestions, guide and account hit their captured paths', () => {
@@ -91,23 +153,25 @@ test('suggestions, guide and account hit their captured paths', () => {
   assert.equal(upstreamRequest('music_account', {}).endpoint, '/youtubei/v1/account/account_menu')
 })
 
-test('ANDROID /player skips WEB SAPISIDHASH and still sends cookies', () => {
-  // Logged-in ANDROID /player + SAPISIDHASH is INVALID_ARGUMENT (probed 2026-11-06).
+test('ANDROID_VR /player skips cookies and WEB SAPISIDHASH', () => {
+  // VR + the music jar is LOGIN_REQUIRED even with visitorData (probed 11/12/2026).
   const sapisid = faker.string.alphanumeric(24)
   const cookies = `SAPISID=${sapisid}; SID=${faker.string.alphanumeric(16)}`
 
   assert.equal(signsWithSapisid('music_stream'), false)
+  assert.equal(attachesCookies('ANDROID_VR'), false)
+  assert.equal(attachesCookies('ANDROID'), true)
   const headers = innertubeSessionHeaders({
     command: 'music_stream',
-    userAgent: ANDROID_USER_AGENT,
+    userAgent: VR_USER_AGENT,
     cookies,
     sapisid,
     timestamp: 1_700_000_000,
   })
 
-  assert.equal(headers.cookie, cookies)
+  assert.equal(headers.cookie, undefined)
   assert.equal(headers.authorization, undefined)
-  assert.equal(headers['user-agent'], ANDROID_USER_AGENT)
+  assert.equal(headers['user-agent'], VR_USER_AGENT)
 })
 
 test('WEB_REMIX browse still signs with SAPISIDHASH', () => {

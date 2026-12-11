@@ -194,11 +194,18 @@ fn stream_to_client(
         playback_source(stream, variant).map_err(io::Error::other)?;
     let video_id = stream.video_id.clone();
     let requested = ClientRange::parse(range);
-    let (start, first) =
-        match first_media_window(client, &mut media_url, &video_id, variant, &requested) {
-            Ok(first) => first,
-            Err(error) => return write_plain(connection, 502, &error.to_string()),
-        };
+    let mut size_index = 0;
+    let (start, first) = match first_media_window(
+        client,
+        &mut media_url,
+        &video_id,
+        variant,
+        &requested,
+        &mut size_index,
+    ) {
+        Ok(first) => first,
+        Err(error) => return write_plain(connection, 502, &error.to_string()),
+    };
     let total = match upstream_total(&first) {
         Some(total) => total,
         None => content_length(&first).unwrap_or(0),
@@ -211,7 +218,14 @@ fn stream_to_client(
     let mut offset = start + copy_body(connection, first)?;
     let mut refreshes = 0;
     while offset <= end {
-        match open_window_chain(client, &media_url, offset, Some(end), refreshes) {
+        match open_window_chain(
+            client,
+            &media_url,
+            offset,
+            Some(end),
+            refreshes,
+            &mut size_index,
+        ) {
             Ok(next) => {
                 let copied = copy_body(connection, next)?;
                 if copied == 0 {
@@ -240,6 +254,7 @@ fn first_media_window(
     video_id: &str,
     variant: Option<&str>,
     requested: &ClientRange,
+    size_index: &mut usize,
 ) -> io::Result<(u64, reqwest::blocking::Response)> {
     let mut refreshes = 0;
     loop {
@@ -255,7 +270,7 @@ fn first_media_window(
             },
             None => requested.start,
         };
-        match open_window_chain(client, media_url, start, None, refreshes) {
+        match open_window_chain(client, media_url, start, None, refreshes, size_index) {
             Ok(response) => return Ok((start, response)),
             Err(WindowAction::RefreshUrl)
                 if refresh_media_url(client, video_id, variant, media_url, &mut refreshes) =>

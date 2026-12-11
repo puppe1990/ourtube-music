@@ -5,6 +5,7 @@ import test from 'node:test'
 import { readFileSync } from 'node:fs'
 
 import {
+  needsMediaSource,
   playPauseAriaLabel,
   playbackSource,
   shouldResumeStall,
@@ -55,6 +56,32 @@ test('playback falls back to adaptive audio when there is no muxed format', () =
 
   assert.equal(source.url, item.audioUrl)
   assert.equal(source.itag, 140)
+})
+
+test('needsMediaSource is true for DASH AAC when muxed itag 18 is gone', () => {
+  // ANDROID /player for NEED2FEEL (FIUnR279sXg, probed 2026-12-10) ships
+  // formats=[] and itag 140 ftypdash. WKWebView <audio src> advances
+  // currentTime with no samples; MSE can append the fMP4 fragments.
+  assert.equal(
+    needsMediaSource(stream({ fallbackUrl: '', fallbackMime: '', fallbackItag: 0 })),
+    true,
+  )
+  assert.equal(needsMediaSource(stream()), false)
+})
+
+test('needsMediaSource leaves muxed itag 18 and a disk m4a stub on audio.src', () => {
+  assert.equal(
+    needsMediaSource(
+      stream({
+        itag: 18,
+        mimeType: 'video/mp4; codecs="avc1.42001E, mp4a.40.2"',
+        fallbackUrl: '',
+        fallbackItag: 0,
+      }),
+    ),
+    false,
+  )
+  assert.equal(needsMediaSource({ mimeType: 'audio/mp4' }), false)
 })
 
 function attributeBag(hidden = false) {
@@ -146,4 +173,10 @@ test('the dock reloads /audio when the stream stalls mid-track', () => {
   assert.match(app, /addEventListener\('stalled'/)
   assert.match(app, /shouldResumeStall/)
   assert.match(app, /stallResumeSrc/)
+})
+
+test('the dock uses MediaSource when ANDROID ships DASH AAC without itag 18', () => {
+  const app = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8')
+  assert.match(app, /needsMediaSource/)
+  assert.match(app, /attachDashAudio/)
 })

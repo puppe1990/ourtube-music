@@ -100,6 +100,15 @@ test('small crimson marks sit on the liked glyph, play discs and account', () =>
   assert.match(cssRule(".account[data-logged-in='true']"), /border-color:\s*var\(--red\)/)
 })
 
+test('album save and share pills match the download chip', () => {
+  const chip = cssRule('.album-chip')
+
+  assert.match(chip, /display:\s*inline-flex/)
+  assert.match(chip, /border-radius:\s*999px/)
+  assert.match(chip, /height:\s*36px/)
+  assert.match(cssRule(".album-chip[data-saved='true']"), /color:\s*var\(--red\)/)
+})
+
 test('offline download control sits beside the row and the downloads page stacks albums', () => {
   assert.match(cssRule('.offline-btn'), /border-radius:\s*50%/)
   assert.match(cssRule(".offline-btn[data-saved='true']"), /color:\s*var\(--red\)/)

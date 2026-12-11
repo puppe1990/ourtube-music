@@ -27,50 +27,56 @@ Chaves Last.fm e sessão Google ficam em `<app_config_dir>/` (`lastfm.json`,
 
 ## Endpoints mapeados (fonte: captura decifrada)
 
-| Comando Tauri          | Endpoint                                                             | Cliente     |
-| ---------------------- | -------------------------------------------------------------------- | ----------- |
-| `music_home`           | `POST /youtubei/v1/browse` (`FEmusic_home` + até 4 `{continuation}`) | WEB_REMIX   |
-| `music_browse`         | `POST /youtubei/v1/browse` (Explorar/Biblioteca)                     | WEB_REMIX   |
-| `music_search`         | `POST /youtubei/v1/search`                                           | WEB_REMIX   |
-| `music_queue`          | `POST /youtubei/v1/next`                                             | WEB_REMIX   |
-| `music_lyrics`         | `/next` → `MPLYt_*` then browse; LRCLib for cues                     | WEB_REMIX   |
-| `music_stream`         | `POST /youtubei/v1/player`                                           | **ANDROID** |
-| `music_suggestions`    | `POST /youtubei/v1/music/get_search_suggestions`                     | WEB_REMIX   |
-| `music_guide`          | `POST /youtubei/v1/guide`                                            | WEB_REMIX   |
-| `music_account`        | `POST /youtubei/v1/account/account_menu`                             | WEB_REMIX   |
-| `offline_list`         | `app_config_dir/offline/index.json`                                  | —           |
-| `offline_save`         | ANDROID `/player` + write `offline/media/*.m4a`                      | ANDROID     |
-| `offline_remove`       | drop one file + index row                                            | —           |
-| `offline_remove_album` | drop every track with that `MPREb_`                                  | —           |
+| Comando Tauri          | Endpoint                                                             | Cliente                         |
+| ---------------------- | -------------------------------------------------------------------- | ------------------------------- |
+| `music_home`           | `POST /youtubei/v1/browse` (`FEmusic_home` + até 4 `{continuation}`) | WEB_REMIX                       |
+| `music_browse`         | `POST /youtubei/v1/browse` (Explorar/Biblioteca)                     | WEB_REMIX                       |
+| `music_search`         | `POST /youtubei/v1/search`                                           | WEB_REMIX                       |
+| `music_queue`          | `POST /youtubei/v1/next`                                             | WEB_REMIX                       |
+| `music_lyrics`         | `/next` → `MPLYt_*` then browse; LRCLib for cues                     | WEB_REMIX                       |
+| `music_stream`         | `POST /youtubei/v1/player`                                           | **ANDROID_VR** then ANDROID/IOS |
+| `music_suggestions`    | `POST /youtubei/v1/music/get_search_suggestions`                     | WEB_REMIX                       |
+| `music_guide`          | `POST /youtubei/v1/guide`                                            | WEB_REMIX                       |
+| `music_account`        | `POST /youtubei/v1/account/account_menu`                             | WEB_REMIX                       |
+| `offline_list`         | `app_config_dir/offline/index.json`                                  | —                               |
+| `offline_save`         | `/player` + write `offline/media/*.m4a`                              | ANDROID_VR then ANDROID/IOS     |
+| `offline_remove`       | drop one file + index row                                            | —                               |
+| `offline_remove_album` | drop every track with that `MPREb_`                                  | —                               |
 
 A home oficial só manda Lançamentos numa continuation. `music_home` segue até 4
 páginas `{continuation}` (Rust e o preview). Mais aponta para
 `FEmusic_new_releases_albums`. `music_browse` não segue continuation.
 
-WEB_REMIX responde `UNPLAYABLE` no `/player`; o cliente ANDROID devolve URL
-direta do `googlevideo.com` no itag 18 progressivo (`ftypmp42`, sondado em
-05/11/2026). IOS só manda AAC DASH (`ftypdash`) que o WKWebView rejeita.
-ANDROID_VR agora responde `LOGIN_REQUIRED`. Não troque isso sem testar o
-`/player` de verdade.
+WEB_REMIX responde `UNPLAYABLE` no `/player`. ANDROID_VR 1.65.10 (Quest 3,
+`www.youtube.com`, visitorData, sem cookie) devolve itag 18 progressivo
+(`ftypmp42`, `ratebypass=yes`, sondado 11/12/2026 em NEED2FEEL). ANDROID hoje
+costuma mandar `formats=[]` e DASH 140 que 403 depois de 1 MiB. IOS só manda
+AAC DASH (`ftypdash`) que o WKWebView rejeita. VR falha em made-for-kids —
+aí cai ANDROID e IOS. Não troque o cliente sem testar o `/player` de verdade.
 
 ## Player
 
-- O `/player` tenta ANDROID e cai para IOS. O `<audio>` toca o MP4 progressivo
-  itag 18 (muxed); o AAC adaptativo só entra se o muxed não vier.
+- O `/player` tenta ANDROID_VR, ANDROID e IOS. O `<audio>` toca o MP4
+  progressivo itag 18 (muxed); o AAC adaptativo só entra se o muxed não vier.
 - O proxy resolve a URL e repassa o `Range` do cliente ao CDN em janelas de
   256/64/16 KiB, escrevendo cada chunk na hora (`open_media`). Baixar a faixa
   inteira antes de responder deixava o `<audio>` mudo por 15–26 s no play frio
   (sondado em 27/11/2026); não volte a bufferizar. 1 MiB no meio da faixa 403
   e o dock ficava tocando mudo (Content-Length incompleto). 403 encolhe a
-  janela, depois pede URL nova ao `/player` (até 4 vezes). O `<audio>` em
+  janela e **fica** nela (16 KiB depois do 1.º 403 a 1 MiB). Content-Range tem
+  que nascer no offset pedido; senão o MP4 quebra. ANDROID hoje frequentemente
+  não manda itag 18 (`formats=[]`, NEED2FEEL 10/12/2026): o itag 140 é
+  `ftypdash` e o `<audio src>` do WKWebView anda o `currentTime` sem sample.
+  O primeiro cliente é ANDROID_VR por isso. Sem muxed, o dock usa MediaSource
+  (`attachDashAudio`). O `<audio>` em
   `waiting`/`stalled` recarrega `/audio` a partir do `currentTime`.
   `bytes=-N` (probe de tamanho do WKWebView) é respondido em 206; antes dava
   416 e o webview desistia da faixa.
   Faixas pinadas em Downloads ficam em `<app_config_dir>/offline/` (`index.json` +
   `media/{videoId}.m4a`, modo `0600`). O `/audio/{videoId}` serve o disco
   primeiro, depois o CDN. Álbum baixa faixa a faixa (JS), sem rajada no CDN.
-- googlevideo GET usa o UA do app Android e não manda Cookie (a captura oficial
-  também não manda). 403 ainda pode aparecer em parte do catálogo.
+- googlevideo GET usa o UA do cliente que gerou a URL (`c=ANDROID_VR` → Quest
+  UA) e não manda Cookie. 403 ainda pode aparecer em parte do catálogo.
 
 ## Login
 
@@ -91,6 +97,7 @@ ANDROID_VR agora responde `LOGIN_REQUIRED`. Não troque isso sem testar o
 | `src-tauri/src/innertube/models.rs`    | structs serde (camelCase pro JS)                 |
 | `src-tauri/src/innertube/parsers.rs`   | JSON → modelo (funções puras, testadas)          |
 | `src-tauri/src/innertube/client.rs`    | corpo da requisição + HTTP blocking              |
+| `src-tauri/src/innertube/player.rs`    | ANDROID_VR /player (origem, visitorData, UA)     |
 | `src-tauri/src/commands.rs`            | comandos Tauri (blocking pool)                   |
 | `src-tauri/src/audio_proxy.rs`         | proxy localhost Range → googlevideo              |
 | `src-tauri/src/stream_windows.rs`      | janelas 256/64/16 KiB + refresh de URL no 403    |
